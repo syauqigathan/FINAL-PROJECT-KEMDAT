@@ -1,23 +1,54 @@
 #!/bin/sh
 # TASK B1 — take a backup of the database.  Run with:  make backup
 #
-# Steps, in this order:
-#  1. create the backup folder (BACKUP_DIR, default "backups") with permission 700
-#  Tip: put `umask 077` near the top, then every file the script creates is owner-only.
-#  2. dump the database:   docker compose exec -T db sh -c 'pg_dump ...' | gzip > <file>
-#     file name: backup_YYYYmmdd_HHMMSS.sql.gz
-#     use --clean --if-exists --no-owner --no-privileges so a restore replaces the tables
-#     and also works on another machine
-#  3. make sure the file is a valid, non-empty dump (gzip -t, and it contains "CREATE TABLE");
-#     a failed pg_dump still leaves a tiny valid .gz, so a bare exit code is not enough
-#     (tip: dump to <file>.part first and rename it only after the check passes)
-#  4. write the SHA-256 checksum next to it: <file>.sha256  in the format "<hex>  <file name>"
-#     (sha256sum on Linux, shasum -a 256 on macOS)
-#  5. set permission 600 on the backup and on the checksum file
-#  6. keep only the newest N backups, N = `go run ./cmd/policy retention_count`
-# Check your work with: make check-backup
 set -eu
 BACKUP_DIR="${BACKUP_DIR:-backups}"
+umask 077   
+sum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
 
-echo "TODO: write scripts/backup.sh (see the steps above)" >&2
-exit 1
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+
+NAME="backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+while [ -e "$BACKUP_DIR/$NAME" ]; do   
+  sleep 1
+  NAME="backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+done
+FILE="$BACKUP_DIR/$NAME"
+PART="$FILE.part"
+trap 'rm -f "$PART"' EXIT
+
+if ! docker compose exec -T db sh -c \
+  'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner --no-privileges' \
+  | gzip > "$PART"; then
+  echo "backup FAILED: pg_dump or gzip returned an error" >&2
+  exit 1
+fi
+
+if ! gzip -t "$PART" 2>/dev/null; then
+  echo "backup FAILED: the file is not a valid gzip file" >&2
+  exit 1
+fi
+if ! gunzip -c "$PART" | grep -q "CREATE TABLE"; then
+  echo "backup FAILED: the dump is empty (no CREATE TABLE)" >&2
+  exit 1
+fi
+if ! gunzip -c "$PART" | grep -q "PostgreSQL database dump complete"; then
+  echo "backup FAILED: the dump is incomplete" >&2
+  exit 1
+fi
+mv "$PART" "$FILE"
+
+( cd "$BACKUP_DIR" && sum256 "$NAME" > "$NAME.sha256" )
+chmod 600 "$FILE" "$FILE.sha256"
+
+KEEP="$(go run ./cmd/policy retention_count)"
+ls -1 "$BACKUP_DIR" | grep -E '^backup_[0-9]{8}_[0-9]{6}\.sql\.gz$' | sort -r \
+  | tail -n +"$((KEEP + 1))" | while read -r OLD; do
+      rm -f "$BACKUP_DIR/$OLD" "$BACKUP_DIR/$OLD.sha256"
+      echo "retention: removed old backup $OLD"
+    done
+
+SIZE="$(wc -c < "$FILE" | tr -d ' ')"
+COUNT="$(ls -1 "$BACKUP_DIR" | grep -cE '^backup_[0-9]{8}_[0-9]{6}\.sql\.gz$' || true)"
+echo "backup OK: $FILE ($SIZE bytes), checksum $FILE.sha256, $COUNT of max $KEEP backups kept"
