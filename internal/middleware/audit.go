@@ -1,30 +1,58 @@
 package middleware
 
 import (
+	"context"
+	"log"
 	"net/http"
+	"time"
 
 	"onprem_release/internal/httpx"
+	"onprem_release/internal/model"
 	"onprem_release/internal/store"
 )
+
+func truncateRunes(s string, maxLen int) string {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen])
+}
 
 // TASK A6 — accounting.
 //
 // Audit is the OUTERMOST middleware of a route, so it also records denied requests
 // (401, 403) and login attempts (including 429).
-//  1. create `info := &model.AuditInfo{}` and put it into the request context
-//     (model.ContextWithAuditInfo) BEFORE calling next; AuthN and Login fill it in
-//  2. wrap the ResponseWriter with httpx.NewStatusRecorder to learn the status code
-//  3. after next has run, write one row with s.InsertAuditLog: user id and username
-//     from info (empty when unknown), method, path, query, status code,
-//     httpx.ClientIP(r) and the user agent. If writing fails, log it and carry on.
-// Use context.WithoutCancel(r.Context()) so a client that disconnects does not lose the entry.
-// audit_logs.username is VARCHAR(50): cut a longer attempted username to 50 characters,
-// otherwise the INSERT fails and an attacker's login attempt disappears from the log.
-// Never store a password or a token.
 func Audit(s *store.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			httpx.NotImplemented(w, "task A6: Audit")
+			info := &model.AuditInfo{}
+			ctx := model.ContextWithAuditInfo(r.Context(), info)
+			rec := httpx.NewStatusRecorder(w)
+
+			next.ServeHTTP(rec, r.WithContext(ctx))
+
+			if s == nil {
+				return
+			}
+
+			entry := model.AuditLog{
+				UserID:     info.UserID,
+				Username:   truncateRunes(info.Username, 50),
+				Method:     truncateRunes(r.Method, 10),
+				Path:       r.URL.Path,
+				Query:      r.URL.RawQuery,
+				StatusCode: rec.Status,
+				IPAddress:  truncateRunes(httpx.ClientIP(r), 50),
+				UserAgent:  r.UserAgent(),
+			}
+
+			auditCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+
+			if err := s.InsertAuditLog(auditCtx, entry); err != nil {
+				log.Printf("audit log insert failed: %v", err)
+			}
 		})
 	}
 }
